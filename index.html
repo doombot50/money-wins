@@ -134,8 +134,10 @@
   </section>
 
   <section class="reveal" id="s-tier">
-    <p class="kicker">It depends on the office</p>
-    <h2>Money talks loudest for the legislature</h2>
+    <p class="kicker">Does the office change the answer?</p>
+    <!-- Headline is written from the data (see the s-tier block below): whether the
+         tiers really split depends on which money metric upstream is publishing. -->
+    <h2 id="tier-h2">By office</h2>
     <p class="lede" id="tier-lede"></p>
     <div class="card"><figure>
       <svg id="tierChart" viewBox="0 0 760 300" role="img" aria-label="Money-leader win rate by office tier"></svg>
@@ -164,7 +166,7 @@
     <div class="card"><figure>
       <svg id="advChart" viewBox="0 0 760 320" role="img" aria-label="Win rate of the best-funded candidate by spending advantage"></svg>
     </figure></div>
-    <p class="note" style="margin-top:12px">Each bar: how often the best-funded candidate won, grouped by how many times more they raised than the next-best-funded rival.</p>
+    <p class="note" id="adv-note" style="margin-top:12px"></p>
   </section>
 
   <section class="reveal" id="s-upsets">
@@ -189,6 +191,39 @@
 const $ = (id) => document.getElementById(id);
 const fmt$ = (n) => '$' + Math.round(n).toLocaleString('en-US');
 const pct = (r) => Math.round(r * 100) + '%';
+const num = (v) => (typeof v === 'number' && isFinite(v)) ? v : null;
+const vp = (v) => (num(v) != null ? v + '%' : '—');
+const esc = (s) => String(s).replace(/[&<>]/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;' }[c]));
+
+// ── Which money? ─────────────────────────────────────────────────────────────
+// The upstream builder (la-campaign-finance/build_money_wins.py) switched its
+// primary metric from money RAISED to money SPENT: the payload gained `metric`
+// and `compare`, and its lead_spent / winner_spent fields now hold dollars spent
+// — where in older payloads (including the seed this repo falls back to when the
+// upstream fetch fails) those same keys held dollars raised. So the page's
+// wording follows `metric` instead of hard-coding one verb; a payload with no
+// `metric` is a pre-switch, raised-based one.
+function metricWords(metric) {
+  return metric === 'spent'
+    ? { verb: 'Spent', past: 'spent', out: 'outspent', outPresent: 'Outspend',
+        leader: 'biggest spender',
+        share: 'how much of the money spent in that race was theirs',
+        axis: 'Biggest spender outspent the runner-up by…' }
+    : { verb: 'Raised', past: 'raised', out: 'outraised', outPresent: 'Outraise',
+        leader: 'best-funded candidate',
+        share: 'how much of the money they raised',
+        axis: 'Best-funded candidate outraised the runner-up by…' };
+}
+
+// Prefer the field that matches the active metric, but fall back to the other
+// name so a one-sided or renamed payload shows a missing figure rather than
+// silently rendering "$NaN".
+function rowMoney(row, side, metric) {
+  const primary = metric === 'spent' ? '_spent' : '_raised';
+  const other = metric === 'spent' ? '_raised' : '_spent';
+  const v = num(row[side + primary]);
+  return v != null ? v : num(row[side + other]);
+}
 
 // Reveal-on-scroll
 const io = new IntersectionObserver((entries) => {
@@ -206,7 +241,7 @@ function el(name, attrs, text) {
 }
 
 // ── Headline count-up ────────────────────────────────────────────────────────
-function animateBig(rate, nRaces) {
+function animateBig(rate, nRaces, w) {
   const target = Math.round(rate * 100);
   const node = $('bigpct');
   let started = false;
@@ -224,10 +259,12 @@ function animateBig(rate, nRaces) {
   new IntersectionObserver((e, obs) => {
     if (e[0].isIntersecting) { run(); obs.disconnect(); }
   }, { threshold: 0.5 }).observe(node);
+  // "1 in N" is derived, not hard-coded — the rate moves with every rebuild.
+  const oneIn = rate < 1 ? Math.max(2, Math.round(1 / (1 - rate))) : null;
   $('bigcap').innerHTML =
     `Across <b>${nRaces.toLocaleString()}</b> contested Louisiana races since 2000, ` +
-    `the candidate with the biggest war chest won <b>${target}%</b> of the time. ` +
-    `Money is a powerful favorite — but roughly <b>1 in 3</b> races, it wasn't enough.`;
+    `the <b>${w.leader}</b> won <b>${target}%</b> of the time.` +
+    (oneIn ? ` Money is a powerful favorite — but in roughly <b>1 in ${oneIn}</b> races, it wasn't enough.` : '');
 }
 
 // ── Tier bars (horizontal) ───────────────────────────────────────────────────
@@ -253,7 +290,11 @@ function renderTier(rows) {
     svg.appendChild(bar);
     // WAAPI keyframes need CSS values — unitless numbers are rejected
     // ("Invalid keyframe value") and the bars would snap instead of grow.
-    bar.animate([{ width: '0px' }, { width: w + 'px' }], { duration: 900, delay: 120 * i, fill: 'forwards', easing: 'cubic-bezier(.2,.7,.2,1)' });
+    // Element.animate is optional (older engines): the setTimeout below is what
+    // actually commits the final size, so skipping the animation is harmless.
+    if (typeof bar.animate === 'function') {
+      bar.animate([{ width: '0px' }, { width: w + 'px' }], { duration: 900, delay: 120 * i, fill: 'forwards', easing: 'cubic-bezier(.2,.7,.2,1)' });
+    }
     setTimeout(() => bar.setAttribute('width', w), 900 + 120 * i);
     svg.appendChild(el('text', { x: X(row.rate) + 8, y: y + bh / 2 + 4, 'font-size': 13,
       'font-weight': 600, 'font-family': 'var(--mono)', fill: 'var(--teal-dark)' }, pct(row.rate)));
@@ -303,7 +344,7 @@ function renderScatter(points, r) {
 }
 
 // ── Advantage bars (vertical) ────────────────────────────────────────────────
-function renderAdvantage(rows) {
+function renderAdvantage(rows, w) {
   const svg = $('advChart');
   const W = 760, H = 320, padB = 64, padT = 30, padL = 46, padR = 20;
   const n = rows.length, gap = 26;
@@ -322,8 +363,10 @@ function renderAdvantage(rows) {
     const bar = el('rect', { x, y: y0, width: bw, height: 0, rx: 7,
       fill: i === n - 1 ? 'var(--teal-dark)' : 'var(--teal)' });
     svg.appendChild(bar);
-    bar.animate([{ height: '0px', y: y0 + 'px' }, { height: h + 'px', y: (y0 - h) + 'px' }],
-      { duration: 850, delay: 120 * i, fill: 'forwards', easing: 'cubic-bezier(.2,.7,.2,1)' });
+    if (typeof bar.animate === 'function') {
+      bar.animate([{ height: '0px', y: y0 + 'px' }, { height: h + 'px', y: (y0 - h) + 'px' }],
+        { duration: 850, delay: 120 * i, fill: 'forwards', easing: 'cubic-bezier(.2,.7,.2,1)' });
+    }
     setTimeout(() => { bar.setAttribute('height', h); bar.setAttribute('y', y0 - h); }, 850 + 120 * i);
     svg.appendChild(el('text', { x: x + bw / 2, y: y0 - h - 10, 'text-anchor': 'middle',
       'font-size': 16, 'font-weight': 700, 'font-family': 'var(--mono)', fill: 'var(--teal-dark)' }, pct(row.rate)));
@@ -333,72 +376,156 @@ function renderAdvantage(rows) {
       'font-size': 11, 'font-family': 'var(--mono)', fill: '#8a948f' }, row.n + ' races'));
   });
   svg.appendChild(el('text', { x: (padL + W - padR) / 2, y: H - 6, 'text-anchor': 'middle',
-    'font-size': 12, fill: 'var(--muted)' }, 'Best-funded candidate outspent the runner-up by…'));
+    'font-size': 12, fill: 'var(--muted)' }, w.axis));
 }
 
 // ── Upsets ───────────────────────────────────────────────────────────────────
-function renderUpsets(upsets) {
+function renderUpsets(upsets, w, metric) {
   const host = $('upsetList');
   const titleCase = (s) => s.replace(/\b([A-Z])([A-Z']+)\b/g, (m, a, b) => a + b.toLowerCase());
-  upsets.slice(0, 6).forEach((u) => {
+  let shown = 0;
+  for (const u of upsets) {
+    if (shown >= 6) break;
+    // Skip a malformed row instead of throwing — one bad row used to take the
+    // whole story down with it.
+    if (!u || typeof u.name !== 'string' || typeof u.winner !== 'string') continue;
+    const lead = rowMoney(u, 'lead', metric), beat = rowMoney(u, 'winner', metric);
     const div = document.createElement('div');
     div.className = 'upset';
-    const spentLine = (u.winner_spent != null)
-      ? `beaten by <span class="win">${titleCase(u.winner)}</span>, who raised <b>${fmt$(u.winner_spent)}</b> (${u.winner_vote_pct}%)`
-      : `beaten by <span class="win">${titleCase(u.winner)}</span> (${u.winner_vote_pct}%)`;
+    const winnerLine = (beat != null)
+      ? `beaten by <span class="win">${titleCase(u.winner)}</span>, who ${w.past} <b>${fmt$(beat)}</b> (${vp(u.winner_vote_pct)})`
+      : `beaten by <span class="win">${titleCase(u.winner)}</span> (${vp(u.winner_vote_pct)})`;
     div.innerHTML =
       `<div class="top"><span class="who">${titleCase(u.name)}</span>` +
-      (u.ratio ? `<span class="ratio">outspent ${u.ratio}×</span>` : '') + `</div>` +
-      `<div class="office">${u.office} · ${u.date}</div>` +
-      `<div class="vs">Raised <b>${fmt$(u.lead_spent)}</b>, took ${u.lead_vote_pct}% — ${spentLine}.</div>`;
+      (num(u.ratio) ? `<span class="ratio">${w.out} ${u.ratio}×</span>` : '') + `</div>` +
+      `<div class="office">${[u.office, u.date].filter(Boolean).join(' · ')}</div>` +
+      `<div class="vs">` +
+      (lead != null ? `${w.verb} <b>${fmt$(lead)}</b>, took ` : 'Took ') +
+      `${vp(u.lead_vote_pct)} — ${winnerLine}.</div>`;
     host.appendChild(div);
-  });
+    shown++;
+  }
+  if (!shown) throw new Error('no usable upset rows');
 }
 
 // ── Load + render ────────────────────────────────────────────────────────────
 // The fetch itself starts in <head> (window.__MW_DATA) so the download runs
 // while the document parses; fall back to fetching here if that ever vanishes.
+function showLoadError(msg) {
+  $('app').innerHTML = `<section><div class="err"><b>Couldn't load the data.</b><br>` +
+    `This page reads <code>data/la_money_wins.json</code>, republished daily from the Louisiana ` +
+    `campaign-finance dataset. That copy is missing or unreadable right now — a reload in a few ` +
+    `minutes usually clears it.<br><small>${esc(msg)}</small></div></section>`;
+}
+
 (window.__MW_DATA || fetch('data/la_money_wins.json'))
   .then((r) => { if (!r.ok) throw new Error('HTTP ' + r.status); return r.json(); })
   .then((d) => {
-    const o = d.overall;
-    animateBig(o.rate, o.n_races);
+    if (!d || typeof d !== 'object' || Array.isArray(d)) throw new Error('payload is not an object');
+    const metric = d.metric === 'spent' ? 'spent' : 'raised';
+    const w = metricWords(metric);
+    const rows = (v) => (Array.isArray(v) && v.length) ? v : null;
 
-    const tiers = d.by_tier.slice().sort((a, b) => b.rate - a.rate);
-    const best = tiers[0], worst = tiers[tiers.length - 1];
-    $('tier-lede').innerHTML =
-      `Break the same races out by office and the picture splits. The best-funded candidate ` +
-      `won <b>${pct(best.rate)}</b> of <b>${best.tier}</b> races but only <b>${pct(worst.rate)}</b> ` +
-      `of <b>${worst.tier}</b> ones — where retail politics and low-dollar races blunt a cash edge.`;
-    renderTier(tiers);
+    // Each section renders independently: a payload that lost or malformed one
+    // slice used to throw into the .catch below and replace the entire story
+    // with the error card. Now it costs only the section that can't be drawn.
+    let drawn = 0;
+    const part = (secId, fn) => {
+      try { fn(); drawn++; }
+      catch (e) {
+        console.error('money-wins: skipping #' + secId, e);
+        const sec = $(secId);
+        if (sec) sec.style.display = 'none';
+      }
+    };
 
-    $('scatter-lede').innerHTML =
-      `Every dot is one candidate in one race: how much of the money they raised, against how much ` +
-      `of the vote they won. The cloud leans up and to the right` +
-      (d.scatter_r != null ? ` (correlation <b>r = ${d.scatter_r.toFixed(2)}</b>)` : '') +
-      ` — but plenty of dots sit well below the line, where money bought fewer votes than it paid for.`;
-    renderScatter(d.scatter, d.scatter_r);
+    part('s-headline', () => {
+      const o = d.overall || {};
+      if (num(o.rate) == null || num(o.n_races) == null) throw new Error('overall.rate/n_races missing');
+      animateBig(o.rate, o.n_races, w);
+    });
 
-    const lo = d.by_advantage[0], hi = d.by_advantage[d.by_advantage.length - 1];
-    $('adv-lede').innerHTML =
-      `A small money lead barely moves the needle — win the money race by less than 2× and you win ` +
-      `only <b>${pct(lo.rate)}</b> of the time. Outspend a rival more than 10-to-1 and it climbs to ` +
-      `<b>${pct(hi.rate)}</b>.`;
-    renderAdvantage(d.by_advantage);
+    part('s-tier', () => {
+      const src = rows(d.by_tier);
+      if (!src) throw new Error('by_tier missing or empty');
+      const tiers = src.filter((t) => t && typeof t.tier === 'string' && num(t.rate) != null)
+                       .sort((a, b) => b.rate - a.rate);
+      if (!tiers.length) throw new Error('by_tier has no usable rows');
+      const best = tiers[0], worst = tiers[tiers.length - 1];
+      // Whether the tiers actually split depends on the metric upstream ships
+      // (they fan out on money raised, mostly close up on money spent), so the
+      // claim is made from the numbers rather than asserted in the markup.
+      const splits = (best.rate - worst.rate) >= 0.1;
+      $('tier-h2').textContent = splits
+        ? `Money talks loudest in ${best.tier} races`
+        : 'Less than you would think';
+      $('tier-lede').innerHTML = splits
+        ? `Break the same races out by office and the picture splits. The ${w.leader} won ` +
+          `<b>${pct(best.rate)}</b> of <b>${best.tier}</b> races but only <b>${pct(worst.rate)}</b> ` +
+          `of <b>${worst.tier}</b> ones — where retail politics and low-dollar races blunt a cash edge.`
+        : `Split the same races by office and the bars barely move: the ${w.leader} won ` +
+          `<b>${pct(best.rate)}</b> of <b>${best.tier}</b> races and <b>${pct(worst.rate)}</b> of ` +
+          `<b>${worst.tier}</b> ones — a spread narrow enough that, at these sample sizes, it could ` +
+          `easily be chance.`;
+      renderTier(tiers);
+    });
 
-    $('upset-lede').innerHTML =
-      `In <b>${d.n_upsets}</b> of these races the biggest spender still lost. The most lopsided:`;
-    renderUpsets(d.upsets);
+    part('s-scatter', () => {
+      const src = rows(d.scatter);
+      if (!src) throw new Error('scatter missing or empty');
+      // Drop points with non-numeric coordinates — they render at cx/cy "NaN".
+      const pts = src.filter((p) => p && num(p.ms) != null && num(p.vs) != null);
+      if (!pts.length) throw new Error('scatter has no usable points');
+      const r = num(d.scatter_r);
+      $('scatter-lede').innerHTML =
+        `Every dot is one candidate in one race: ${w.share}, against how much ` +
+        `of the vote they won. The cloud leans up and to the right` +
+        (r != null ? ` (correlation <b>r = ${r.toFixed(2)}</b>)` : '') +
+        ` — but plenty of dots sit well below the line, where money bought fewer votes than it paid for.`;
+      renderScatter(pts, r);
+    });
 
-    $('methodText').textContent = d.methodology;
-    $('stamp').textContent = `Louisiana Secretary of State results × Board of Ethics fundraising · ` +
-      `${d.span} · built ${d.generated}`;
+    part('s-advantage', () => {
+      const src = rows(d.by_advantage);
+      if (!src) throw new Error('by_advantage missing or empty');
+      const buckets = src.filter((b) => b && num(b.rate) != null);
+      if (!buckets.length) throw new Error('by_advantage has no usable rows');
+      $('adv-note').textContent =
+        `Each bar: how often the ${w.leader} won, grouped by how many times more they ` +
+        `${w.past} than the runner-up.`;
+      // Look buckets up by name: upstream omits buckets with no races, so
+      // by_advantage[0] is not necessarily "<2x" (nor the last one ">10x").
+      const at = (name) => buckets.find((b) => b.bucket === name);
+      const lo = at('<2x'), hi = at('>10x');
+      $('adv-lede').innerHTML = (lo && hi)
+        ? `A small money lead barely moves the needle — win the money race by less than 2× and you win ` +
+          `only <b>${pct(lo.rate)}</b> of the time. ${w.outPresent} a rival more than 10-to-1 and it ` +
+          `climbs to <b>${pct(hi.rate)}</b>.`
+        : `The bigger the money lead, the better the odds — here is how often the ${w.leader} won, ` +
+          `grouped by how far ahead of the runner-up they were.`;
+      renderAdvantage(buckets, w);
+    });
+
+    part('s-upsets', () => {
+      if (!Array.isArray(d.upsets)) throw new Error('upsets missing');
+      const n = num(d.n_upsets);
+      $('upset-lede').innerHTML = (n != null)
+        ? `In <b>${n}</b> of these races the ${w.leader} still lost. The most lopsided:`
+        : `The races where the ${w.leader} still lost — the most lopsided:`;
+      renderUpsets(d.upsets, w, metric);
+    });
+
+    if (!drawn) throw new Error('payload had no usable sections');
+
+    if (typeof d.methodology === 'string' && d.methodology) {
+      // The upstream text carries markdown emphasis (**spent**); textContent
+      // would print the asterisks literally.
+      $('methodText').textContent = d.methodology.replace(/\*\*(.+?)\*\*/g, '$1');
+    }
+    $('stamp').textContent = ['Louisiana Secretary of State results × Board of Ethics filings',
+      d.span, d.generated ? 'built ' + d.generated : null].filter(Boolean).join(' · ');
   })
-  .catch((err) => {
-    $('app').innerHTML = `<section><div class="err"><b>Couldn't load the data.</b><br>` +
-      `Expected <code>data/la_money_wins.json</code> — run <code>python3 build_money_wins.py</code> ` +
-      `and serve via <code>la_ethics_server.py</code>.<br><small>${err.message}</small></div></section>`;
-  });
+  .catch((err) => showLoadError(err && err.message ? err.message : String(err)));
 </script>
 </body>
 </html>
