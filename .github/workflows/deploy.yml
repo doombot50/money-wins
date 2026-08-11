@@ -26,33 +26,71 @@ concurrency:
 jobs:
   build:
     runs-on: ubuntu-latest
+    # The `pages` concurrency group is never cancelled, so a hung step would
+    # block every later deploy for the 6-hour default. Nothing here takes
+    # minutes.
+    timeout-minutes: 10
     steps:
       - uses: actions/checkout@v4
 
       - name: Refresh money-wins data from la-campaign-finance
-        # Public raw URL — no token needed. If the fetch fails (e.g. a bad
-        # deploy upstream), fall back to the committed seed so the site still
-        # ships rather than breaking.
+        # Public raw URL — no token needed. The download is retried, then gated
+        # by .github/scripts/validate_money_wins.py: it must parse, carry the
+        # keys index.html reads, use a money metric the page understands, and not
+        # be an older rebuild than the copy we already have. Anything less and we
+        # keep the committed seed so the site still ships — but as a warning
+        # annotation, not silently, because a green deploy that quietly serves
+        # month-old data is the failure mode this repo is most exposed to.
         run: |
-          mkdir -p data
+          set -euo pipefail
           URL="https://raw.githubusercontent.com/doombot50/la-campaign-finance/main/la_money_wins.json"
-          if curl -fsSL "$URL" -o data/la_money_wins.json.new \
-             && python3 -c "import json,sys; json.load(open('data/la_money_wins.json.new'))"; then
-            mv data/la_money_wins.json.new data/la_money_wins.json
-            echo "Refreshed data/la_money_wins.json from upstream."
+          mkdir -p data
+          outcome="fell back to the committed seed"
+          if curl -fsSL --retry 3 --retry-delay 5 --retry-all-errors --max-time 120 \
+                  -o data/la_money_wins.json.new "$URL"; then
+            if python3 .github/scripts/validate_money_wins.py data/la_money_wins.json.new \
+                 --baseline data/la_money_wins.json --stale-days 10; then
+              mv data/la_money_wins.json.new data/la_money_wins.json
+              outcome="refreshed from upstream"
+            else
+              echo "::warning title=money-wins data::Upstream la_money_wins.json failed validation — deploying the committed seed instead."
+            fi
           else
-            rm -f data/la_money_wins.json.new
-            echo "Upstream fetch failed — keeping committed seed data/la_money_wins.json."
+            echo "::warning title=money-wins data::Could not fetch la_money_wins.json from la-campaign-finance — deploying the committed seed instead."
           fi
+          rm -f data/la_money_wins.json.new
+          # Whatever we ended up with is what visitors get, so it has to be
+          # usable on its own terms. If even the seed is broken there is nothing
+          # to publish: fail instead of deploying a page that can only show its
+          # error card.
+          if ! python3 .github/scripts/validate_money_wins.py data/la_money_wins.json --stale-days 10; then
+            echo "::error title=money-wins data::data/la_money_wins.json is unusable and upstream did not provide a replacement — refusing to deploy."
+            exit 1
+          fi
+          echo "Data: $outcome." >> "$GITHUB_STEP_SUMMARY"
 
       - name: Assemble _site
         run: |
+          set -euo pipefail
           rm -rf _site && mkdir -p _site
-          cp index.html _site/
-          cp CNAME _site/ 2>/dev/null || true
-          cp .nojekyll _site/ 2>/dev/null || true
+          cp index.html CNAME .nojekyll _site/
           cp -r vendor _site/
           cp -r data _site/
+          # A missing CNAME drops the custom domain and a missing font or data
+          # file breaks the page, so assert instead of shipping a half site.
+          # (.nojekyll is legitimately empty, so it is checked for existence.)
+          for f in index.html CNAME data/la_money_wins.json \
+                   vendor/fonts/libre-franklin-latin-400-normal.woff2 \
+                   vendor/fonts/ibm-plex-mono-latin-600-normal.woff2; do
+            if [ ! -s "_site/$f" ]; then
+              echo "::error::_site/$f is missing or empty — refusing to deploy."
+              exit 1
+            fi
+          done
+          if [ ! -f _site/.nojekyll ]; then
+            echo "::error::_site/.nojekyll is missing — refusing to deploy."
+            exit 1
+          fi
           echo "Site contents:"; find _site -type f | sort
 
       - uses: actions/upload-pages-artifact@v3
@@ -62,6 +100,7 @@ jobs:
   deploy:
     needs: build
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     environment:
       name: github-pages
       url: ${{ steps.deployment.outputs.page_url }}
